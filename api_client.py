@@ -1,10 +1,12 @@
 
+import json
 import re
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 
 import requests
 import obd_reader
-from datetime import datetime, timezone
 
 
 class APIClient:
@@ -13,13 +15,23 @@ class APIClient:
         self.base_url = "https://finalproject-backend-3r92.onrender.com"
         self.Reader = obd_reader.OBDReader()
         # self.vehicle_id = "81736fa5-3467-4428-adbd-72f40c27802f"  # Replace with the actual vehicle ID
-        self.vehicle_id = "de9a7515-7753-4f4c-9c09-20a3a0e93220"  # Replace with the actual vehicle ID
+        self.vehicle_id = "98852802-068f-44e0-900f-1326beaf0da3"  # Replace with the actual vehicle ID
         self.current_driving_session_id = None
+        self.dtc_data_file = Path(__file__).with_name("dtc_data.json")
+        try:
+            self.read_and_store_dtc_codes()
+        except Exception as e:
+            print(f"Error occurred while reading or storing DTCs: {e}")
+
         if self.check_connection():
             try:
                 self.send_offline_data()
             except Exception as e:
                 print(f"Error occurred while sending offline data: {e}")
+            try:
+                self.send_offline_dtc_data()
+            except Exception as e:
+                print(f"Error occurred while sending offline DTC data: {e}")
         else:
             print("No connection to the server. Data will be stored locally.")
     
@@ -91,7 +103,10 @@ class APIClient:
             return False
     
     def post(self, endpoint, data):
-        response = requests.post(f"{self.base_url}{endpoint}", json=data)
+        response = requests.post(
+            f"{self.base_url}{endpoint}", json=data, timeout=10
+        )
+        response.raise_for_status()
         return response.json()
 
     def post_query(self, endpoint, params):
@@ -164,6 +179,62 @@ class APIClient:
         endpoint = "/api/telemetry"
         response = self.post(endpoint, telemetry)
         print(response)
+
+    def read_dtc_queue(self):
+        if not self.dtc_data_file.exists():
+            return []
+
+        with self.dtc_data_file.open("r", encoding="utf-8") as file:
+            queue = json.load(file)
+        if not isinstance(queue, list):
+            raise ValueError("The local DTC queue must contain a JSON list.")
+        return queue
+
+    def write_dtc_queue(self, queue):
+        with self.dtc_data_file.open("w", encoding="utf-8") as file:
+            json.dump(queue, file, indent=2)
+
+    def read_and_store_dtc_codes(self):
+        dtc_records = self.Reader.get_dtc() or []
+        codes = []
+        for record in dtc_records:
+            if not isinstance(record, (tuple, list)) or not record:
+                continue
+            code = record[0]
+            if isinstance(code, str) and code.strip():
+                codes.append(code.strip().upper())
+        codes = list(dict.fromkeys(codes))
+        if not codes:
+            print("No diagnostic trouble codes found.")
+            return
+
+        queue = self.read_dtc_queue()
+        queue.append({"vehicle_id": self.vehicle_id, "codes": codes})
+        self.write_dtc_queue(queue)
+        print(f"Stored {len(codes)} DTC(s) in {self.dtc_data_file}.")
+
+    def send_offline_dtc_data(self):
+        queue = self.read_dtc_queue()
+        if not queue:
+            print("No offline DTC data to send.")
+            return
+
+        pending = []
+        for batch in queue:
+            try:
+                response = self.post("/api/diagnostics/scan", batch)
+            except (requests.exceptions.RequestException, ValueError) as e:
+                print(f"Error occurred while sending offline DTC data: {e}")
+                pending.append(batch)
+                continue
+
+            if isinstance(response, dict) and response.get("success") is True:
+                print(f"Sent offline DTC data: {response}")
+            else:
+                print(f"Backend did not accept offline DTC data: {response}")
+                pending.append(batch)
+
+        self.write_dtc_queue(pending)
 
     def send_diagnostics_info(self, info):
         endpoint = "/api/diagnostics"
